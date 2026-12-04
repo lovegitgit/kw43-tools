@@ -15,7 +15,7 @@
 
 | 文件 | 说明 |
 | :--- | :--- |
-| `kw43_nbu_flash.py` | 主控脚本：自动探测芯片真实地址、合并 Combo 镜像、通过 COM/ISP 烧录 NBU 与可选主核应用 |
+| `kw43_nbu_flash.py` | 主控脚本：自动探测芯片真实地址、跳过 `0xFF` 空洞直接两段式 COM/ISP 烧录 NBU 与可选主核应用（可选 `-o` 导出单文件 Combo） |
 | `nbu-trigger.bin` | 主核自触发辅助固件：启动后自动调用 ROM API `0xEB200200` 触发 NBU 更新，无需串口按键交互 |
 | `wireless_uart_bm.elf` | 示例验证应用（ELF）：脚本在内存中自动提取纯净 FLW 段烧录（不生成中间 `.bin`），启动时自动打印当前 `NBU Version`，并集成 LVD 软件冷复位 |
 | `KW43_NBU_GUIDE.md` | 本文档 |
@@ -43,7 +43,17 @@ KW43 的主核（Core 0）代码链接在 TRDC Flash Logical Window（FLW）`0x0
 | `NBU_UPDATE_IMG_ADDR`（通常 `0x00080000`） | 由 CMPA `IFR[0x01000334]` 指定 | `.sb4` 暂存 / 恢复区，供 BootROM 验签解密后搬运至物理 `0x00000000` |
 | `0x11002000 ~ 0x110037FF` | CMPA 只读映射 `0x01000000` 起（长度 `0x1800` / 6 KiB） | IFR0 配置区（`flash-erase-all` 不会擦除 IFR0） |
 
-> **跨版本动态基址特性**：由于不同版本的 NBU 占用空间可能不同（例如 288 KiB 与 352 KiB 之间切换），ISP 模式中 NBU 区域受硬件保护，`kw43_nbu_flash.py` 会按 32 KiB 步进从 `0x00048000` 起依次探测首个可读地址，自动确定当前真实的 `FLW_BASE`。在 NBU 更新完成后重进 ISP 烧录 `--app` 时，脚本会**重新探测更新后的新 `FLW_BASE`**，避免写错物理起点。
+#### 为什么必须按 32 KiB (`0x8000`) 步进探测物理地址（而不是写 FLW `0x00800000` 或按 4 KiB 步进）？
+
+1. **`blhost` / BootROM ISP 仅接受物理 Flash 地址**：FLW（`0x00800000`）是给主核总线访问用的逻辑重映射窗口；J-Link / IDE 之所以能直接烧 `0x00800000`，是因为 J-Link Flash Loader 在内部做了 FLW 到物理地址的换算，而 ROM ISP 底层直接调用 FMU，写 `0x00800000` 会返回 `Memory Range Invalid`。
+2. **`TRDC_FLW_ABASE` 硬件寄存器决定 32 KiB 最小粒度**（见 `PERI_TRDC.h`）：
+
+| 寄存器字段 | 位域 (MSB -> LSB) | 掩码 / 偏移 | 硬件含义 |
+| :--- | :--- | :--- | :--- |
+| `TRDC_FLW_ABASE.ABASE_L` | `[21:15]` | `0x3F8000` / `SHIFT=15` | FLW 物理基址有效位，最小步进 **`1 << 15 = 0x8000 = 32 KiB`** |
+| 保留低位 | `[14:0]` | — | 硬件固定为 `0`，因此 FLW 起点无法对齐在非 32 KiB 的 4 KiB / 8 KiB 边界上 |
+
+3. **面向未来 NBU 体积变化的探测范围**：`kw43_nbu_flash.py` 按 `0x8000`（32 KiB）步进，从 **`0x00030000`（192 KiB，180 KiB 之后的首个 32 KiB 边界）** 一路探测至 **`0x00070000`（448 KiB）**，首个通过 ISP `read-memory` 返回可读的地址即为当前真实的 `FLW_BASE`。在 NBU 更新完成后烧录 `--app` 时，脚本会**重新探测更新后的新 `FLW_BASE`**，兼容未来更小或更大体积的 NBU 固件。
 
 ### 2.2 CMPA/IFR NBU 地址解码规则（MSB -> LSB）
 
@@ -80,19 +90,18 @@ python -c "import spsdk, serial; print('spsdk:', spsdk.__version__)"
 ### 3.2 自动化执行流程
 
 ```mermaid
-flowchart TD
-    A["进入 ISP 模式并连接 COM 口 (默认 460800)"] --> B["get-property 1 校验连接 + 按需检查 IFR0"]
-    B --> C["读取 IFR[0x01000330] / IFR[0x01000334] 解码 NBU_UPDATE_IMG_ADDR"]
-    C --> D["按 32 KiB 步进探测当前真实 FLW_BASE (如 0x00048000 / 0x00058000)"]
-    D --> E["动态拼接 Combo: nbu-trigger.bin + 0xFF padding + .sb4 (精准对齐 NBU_UPDATE_IMG_ADDR)"]
-    E --> F{"是否 --dry-run?"}
-    F -- "是" --> G["仅生成 Combo 并打印布局与等效 blhost 命令后退出"]
-    F -- "否" --> H["flash-erase-all -> write-memory FLW_BASE Combo -> reset"]
-    H --> I["自动切 115200 监听串口确认 Triggering BOOTLOADER_ForceNBUUpdate"]
-    I --> J["轮询 ISP get-property 1，BootROM 安装完成后立刻恢复响应"]
-    J --> K{"是否指定 --app?"}
-    K -- "否" --> L["NBU 更新完成"]
-    K -- "是" --> M["自动重连 ISP -> 重新探测新 FLW_BASE -> flash-erase-region -> 烧录 App -> reset"]
+flowchart LR
+    A["1. 连ISP/读IFR\n试读 0x0"] --> B{"0x0空片?"}
+    B -- "是" --> C1["恢复地址0x80000\n探 FLW_BASE"]
+    B -- "否" --> C2["解码更新地址\n32K探 FLW_BASE"]
+    C1 --> D{"dry-run?"}
+    C2 --> D
+    D -- "是" --> E1["打印计划退出"]
+    D -- "否" --> E2["2. 全擦/写trigger\n写.sb4 + reset"]
+    E2 --> F["3. 115200确触发\n轮询ISP等安装"]
+    F --> G{"--app?"}
+    G -- "否" --> H1["完成"]
+    G -- "是" --> H2["4. 重探FLW_BASE\n局部擦写App"]
 ```
 
 ### 3.3 常用命令
@@ -100,10 +109,10 @@ flowchart TD
 进入 ISP 模式（FRDM-KW43：按住 `SW2` 插上 `J28` USB，随后松开 `SW2`）后执行：
 
 ```powershell
-# 1. 只读探测真实地址并生成精准 Combo（不擦除、不写入、不复位），加 -v 查看每条 ISP 指令与响应
+# 1. 只读探测真实地址并打印分段烧录计划（不擦除、不写入、不复位），加 -v 查看每条 ISP 指令与响应
 python .\kw43_nbu_flash.py -f .\kw43_nbu_ble_hosted.sb4 -p COM15,460800 --dry-run -v
 
-# 2. 一键烧录 NBU 固件（默认连接 ISP 并自动完成触发与安装）
+# 2. 一键烧录 NBU 固件（默认跳过中间 0xFF 空洞直接分两段写入，零多余文件）
 python .\kw43_nbu_flash.py -f .\kw43_nbu_ble_hosted.sb4 -p COM15,460800
 
 # 3. 烧录 NBU 后接着烧录验证应用（直接传 .elf，脚本在内存中自动提取 FLW 段，不生成中间文件；亦支持 raw .bin）
@@ -122,7 +131,8 @@ python .\kw43_nbu_flash.py -f .\kw43_nbu_ble_hosted.sb4 -p COM15,460800 --app .\
 | `-p, --port` | `COM15` | ISP 串口号，支持 `COM15,460800` 简写 |
 | `-b, --baudrate` | `460800` | ISP 波特率（未在 `-p` 中指定时生效） |
 | `--app` | 无 | 可选：NBU 更新完成后继续烧录的主核应用（支持 `.bin` 或 `.elf`） |
-| `--dry-run` | 关闭 | 连 ISP 只读探测真实基址与 `IFR[0x01000334]`，生成 Combo 后退出，不擦不写 |
+| `--dry-run` | 关闭 | 连 ISP 只读探测真实基址与 `IFR[0x01000330/0x01000334]`，打印布局后退出，不擦不写 |
+| `-o, --output` | 无（不生成） | 可选：显式导出带 `0xFF` 填充的单文件 Combo `.bin`（默认不生成，ISP 直接分两段写以节省约 40% 传输量） |
 | `-v, --verbose` | 关闭 | 运行期实时缩进打印每条等效 `blhost` 指令（`>>>`）与响应结果（`<<<`） |
 | `--ifr0` | `kw43IFR0LOCAnchor.bin` | 可选 IFR0 配置文件；文件存在时先读后判，一致则自动跳过写入 |
 | `--skip-ifr0` / `--force-ifr0` | 关闭 | 跳过 IFR0 检查 / 强制擦写 IFR0 |

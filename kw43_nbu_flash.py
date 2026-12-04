@@ -33,10 +33,14 @@ DEFAULT_IFR0_FILE = SCRIPT_DIR / "kw43IFR0LOCAnchor.bin"
 
 # KW43 Flash & IFR constants
 MAIN_APP_PHYS_ADDR = 0x00058000  # Fallback physical flash start when not probing ISP
-FLW_BASE_CANDIDATES = (0x00048000, 0x00050000, 0x00058000, 0x00060000)  # 32 KiB TRDC_FLW steps
+TRDC_FLW_ABASE_SHIFT = 15        # TRDC_FLW_ABASE[21:15] hardware granularity = 32 KiB
+FLW_BASE_STEP = 1 << TRDC_FLW_ABASE_SHIFT  # 0x00008000 (32 KiB)
+FLW_BASE_MIN_ADDR = 0x00030000   # 192 KiB (first 32 KiB boundary > 180 KiB)
+FLW_BASE_MAX_ADDR = 0x00070000   # 448 KiB (below default 0x00080000 staging slot)
+FLW_BASE_CANDIDATES = tuple(range(FLW_BASE_MIN_ADDR, FLW_BASE_MAX_ADDR + 1, FLW_BASE_STEP))
 MAIN_APP_FLW_ADDR = 0x00800000   # Logical FLW window start (used by J-Link/J-Flash)
 MAIN_APP_FLW_SIZE = 0x00180000   # 1.5 MiB FLW window end (0x00980000)
-MAX_APP_FLASH_SIZE = MAIN_APP_FLW_SIZE - 0x00048000  # 0x138000 (~1.22 MiB max main-core flash)
+MAX_APP_FLASH_SIZE = MAIN_APP_FLW_SIZE - FLW_BASE_MIN_ADDR  # 0x150000 (~1.31 MiB max main-core flash)
 DEFAULT_SB4_PHYS_ADDR = 0x00080000
 FLASH_SECTOR_SIZE = 0x2000       # 8 KB sector size on KW43
 DEFAULT_PAD_BYTE = 0xFF
@@ -241,8 +245,41 @@ def validate_app_binary(app_path: Path) -> tuple[bytes, Path]:
     return app_path.read_bytes(), app_path
 
 
+def load_trigger_and_sb4(
+    trigger_path: Path,
+    sb4_path: Path,
+    base_addr: int,
+    sb4_addr: int,
+) -> tuple[bytes, bytes, int]:
+    """Validate and load trigger binary and .sb4 image without padding.
+
+    Returns (trigger_data, sb4_data, gap_len).
+    """
+    if not trigger_path.is_file():
+        raise FileNotFoundError(f"Trigger binary not found: {trigger_path}")
+    if not sb4_path.is_file():
+        raise FileNotFoundError(f"SB4 file not found: {sb4_path}")
+    if sb4_addr <= base_addr:
+        raise ValueError(
+            f"SB4 address (0x{sb4_addr:08X}) must be greater than base address (0x{base_addr:08X})."
+        )
+    trigger_data = trigger_path.read_bytes()
+    sb4_data = sb4_path.read_bytes()
+    if not trigger_data:
+        raise ValueError(f"Trigger binary is empty: {trigger_path}")
+    if not sb4_data:
+        raise ValueError(f"SB4 file is empty: {sb4_path}")
+    sb4_offset = sb4_addr - base_addr
+    if len(trigger_data) > sb4_offset:
+        raise ValueError(
+            f"Trigger binary ({len(trigger_data)} B) exceeds space before SB4 "
+            f"(0x{sb4_offset:X} B between 0x{base_addr:08X} and 0x{sb4_addr:08X})."
+        )
+    return trigger_data, sb4_data, sb4_offset - len(trigger_data)
+
+
 def print_summary_and_commands(
-    output_path: Path,
+    output_path: Optional[Path],
     trigger_path: Path,
     sb4_path: Path,
     base_addr: int,
@@ -251,8 +288,6 @@ def print_summary_and_commands(
     trigger_len: int,
     pad_len: int,
     sb4_len: int,
-    total_len: int,
-    erase_size: int,
     port: str,
     baudrate: int,
     app_path: Optional[Path] = None,
@@ -261,15 +296,22 @@ def print_summary_and_commands(
     ifr_rec_word: Optional[int] = None,
     ifr_upd_word: Optional[int] = None,
 ) -> None:
-    """Print combo binary layout and one-step blhost / J-Flash commands."""
+    """Print NBU flash layout, address derivations, and equivalent blhost commands."""
     sb4_offset = sb4_addr - base_addr
     flw_sb4_addr = MAIN_APP_FLW_ADDR + sb4_offset
+    payload_len = trigger_len + sb4_len
+    total_span = sb4_offset + sb4_len
+    erase_size = align_up(total_span, FLASH_SECTOR_SIZE)
     port_arg = port if baudrate == 57600 else f"{port},{baudrate}"
 
-    print("\n================ Combo Binary Layout ================")
-    print(f"Output file : {output_path}")
-    print(f"Total size  : {total_len} bytes (0x{total_len:X}), 8KB-aligned erase: 0x{erase_size:X}")
-    print("Address & Padding Derivation:")
+    print("\n================ NBU Flash Plan & Layout ================")
+    if output_path is not None:
+        print(f"Combo file  : {output_path} ({total_span} B, 8KB-aligned erase: 0x{erase_size:X})")
+    print(
+        f"ISP payload : {payload_len} bytes (0x{payload_len:X}) — "
+        f"direct 2-segment write (skips {pad_len} B / 0x{pad_len:X} 0x{pad_byte:02X} gap)"
+    )
+    print("Address Derivation:")
     if ifr_rec_word is not None:
         print(
             f"  IFR[0x{IFR_NBU_RECOVERY_ADDR_OFFSET:08X}] (NBU_RECOVERY_IMG_ADDR): "
@@ -285,30 +327,34 @@ def print_summary_and_commands(
         f"= 0x{sb4_offset:08X} ({sb4_offset} B)"
     )
     print(
-        f"  pad_len    = sb4_offset (0x{sb4_offset:08X}) - trigger_len (0x{trigger_len:08X}) "
-        f"= 0x{pad_len:08X} ({pad_len} B)"
+        f"  gap_len    = sb4_offset (0x{sb4_offset:08X}) - trigger_len (0x{trigger_len:08X}) "
+        f"= 0x{pad_len:08X} ({pad_len} B skipped during ISP write)"
     )
     print(
-        f"  [0x00000000 .. 0x{trigger_len - 1:08X}] -> Phys 0x{base_addr:08X} "
+        f"  Seg 1 -> Phys 0x{base_addr:08X} .. 0x{base_addr + trigger_len - 1:08X} "
         f"(FLW 0x{MAIN_APP_FLW_ADDR:08X}) : {trigger_path.name} ({trigger_len} B)"
     )
     print(
-        f"  [0x{trigger_len:08X} .. 0x{sb4_offset - 1:08X}] -> Phys 0x{base_addr + trigger_len:08X} "
-        f"                  : 0x{pad_byte:02X} padding ({pad_len} B)"
+        f"  Gap   -> Phys 0x{base_addr + trigger_len:08X} .. 0x{sb4_addr - 1:08X} "
+        f"                  : erased 0x{pad_byte:02X} ({pad_len} B, not transferred)"
     )
     print(
-        f"  [0x{sb4_offset:08X} .. 0x{total_len - 1:08X}] -> Phys 0x{sb4_addr:08X} "
+        f"  Seg 2 -> Phys 0x{sb4_addr:08X} .. 0x{sb4_addr + sb4_len - 1:08X} "
         f"(FLW 0x{flw_sb4_addr:08X}) : {sb4_path.name} ({sb4_len} B)"
     )
-    print("=====================================================")
+    print("=========================================================")
 
-    print("\n======== One-Step blhost Commands (ISP Mode) ========")
+    print("\n======== Equivalent blhost Commands (ISP Mode) ========")
     print(f"blhost -p {port_arg} get-property 1")
     print(f"blhost -p {port_arg} read-memory 0x{IFR_NBU_UPDATE_ADDR_OFFSET:08X} 4")
     print(f"blhost -p {port_arg} flash-erase-all")
-    print(f'blhost -p {port_arg} write-memory 0x{base_addr:08X} "{output_path}"')
+    if output_path is not None:
+        print(f'blhost -p {port_arg} write-memory 0x{base_addr:08X} "{output_path}"')
+    else:
+        print(f'blhost -p {port_arg} write-memory 0x{base_addr:08X} "{trigger_path}"')
+        print(f'blhost -p {port_arg} write-memory 0x{sb4_addr:08X} "{sb4_path}"')
     print(f"blhost -p {port_arg} reset")
-    print("# Note: On KW43, press SW1 (Reset) or replug USB (without SW2) to exit ISP and run nbu-trigger.bin.")
+    print("# Note: On KW43, press SW1 (Reset) or replug USB (without SW2) if ISP does not auto-exit.")
     if app_path is not None:
         print("")
         print("# After NBU install completes (board remains in ISP; re-enter ISP via SW2 + USB only if unreachable):")
@@ -323,11 +369,80 @@ def print_summary_and_commands(
             )
         print(f"blhost -p {port_arg} reset")
         print("# Note: Press SW1 (Reset) or replug USB (without SW2) to exit ISP and boot the app.")
-    print("=====================================================")
+    print("=======================================================")
+    if output_path is not None:
+        print(
+            f'[TIP] J-Flash / J-Link can also flash "{output_path.name}" directly at '
+            f"FLW address 0x{MAIN_APP_FLW_ADDR:08X} (maps to physical 0x{base_addr:08X}).\n"
+        )
+
+
+def print_blank_recovery_summary(
+    trigger_path: Path,
+    trigger_len: int,
+    base_addr: int,
+    sb4_path: Path,
+    sb4_len: int,
+    recovery_addr: int,
+    port: str,
+    baudrate: int,
+    app_path: Optional[Path] = None,
+    app_addr: Optional[int] = None,
+    app_erase_size: Optional[int] = None,
+    ifr_rec_word: Optional[int] = None,
+    ifr_upd_word: Optional[int] = None,
+) -> None:
+    """Print blank-chip NBU recovery plan (flashes both trigger bin and .sb4) and equivalent blhost commands."""
+    port_arg = format_port_arg(port, baudrate)
+    gap_len = (recovery_addr - base_addr) - trigger_len
+    print("\n================ Blank-Chip NBU Recovery Plan ================")
+    print("Mode        : Blank-chip recovery (Flash 0x00000000 erased / no NBU present)")
     print(
-        f'[TIP] J-Flash / J-Link can also flash "{output_path.name}" directly at '
-        f"FLW address 0x{MAIN_APP_FLW_ADDR:08X} (maps to physical 0x{base_addr:08X}).\n"
+        f"ISP payload : {trigger_len + sb4_len} bytes — direct 2-segment write "
+        f"(skips {gap_len} B 0xFF gap)"
     )
+    print("Address Derivation:")
+    if ifr_rec_word is not None and ifr_rec_word not in (0x00000000, 0xFFFFFFFF):
+        print(
+            f"  IFR[0x{IFR_NBU_RECOVERY_ADDR_OFFSET:08X}] (NBU_RECOVERY_IMG_ADDR): "
+            f"{format_ifr_addr_derivation(ifr_rec_word)}"
+        )
+    else:
+        word_str = f"0x{ifr_rec_word:08X}" if ifr_rec_word is not None else "unreadable"
+        print(
+            f"  IFR[0x{IFR_NBU_RECOVERY_ADDR_OFFSET:08X}] = {word_str} (unset) -> "
+            f"using ROM default recovery address 0x{recovery_addr:08X}"
+        )
+    if ifr_upd_word is not None:
+        print(f"  IFR[0x{IFR_NBU_UPDATE_ADDR_OFFSET:08X}] = 0x{ifr_upd_word:08X}")
+    print(
+        f"  Seg 1 -> Phys 0x{base_addr:08X} .. 0x{base_addr + trigger_len - 1:08X} "
+        f"(FLW 0x{MAIN_APP_FLW_ADDR:08X}) : {trigger_path.name} ({trigger_len} B)"
+    )
+    print(
+        f"  Seg 2 -> Phys 0x{recovery_addr:08X} .. 0x{recovery_addr + sb4_len - 1:08X} "
+        f"                  : {sb4_path.name} ({sb4_len} B)"
+    )
+    print("==============================================================")
+
+    print("\n======== Equivalent blhost Commands (Blank-Chip Recovery) ========")
+    print(f"blhost -p {port_arg} get-property 1")
+    print(f"blhost -p {port_arg} read-memory 0x{IFR_NBU_RECOVERY_ADDR_OFFSET:08X} 4")
+    print(f"blhost -p {port_arg} flash-erase-all")
+    print(f'blhost -p {port_arg} write-memory 0x{base_addr:08X} "{trigger_path}"')
+    print(f'blhost -p {port_arg} write-memory 0x{recovery_addr:08X} "{sb4_path}"')
+    print(f"blhost -p {port_arg} reset")
+    print("# Note: Exit ISP / power-cycle without SW2 so BootROM installs NBU into flash 0x0.")
+    if app_path is not None:
+        app_addr_str = f"0x{app_addr:08X}" if app_addr is not None else "<auto-detected FLW_BASE>"
+        print("")
+        print("# After BootROM installs NBU, re-detect new FLW_BASE and flash the app:")
+        print(f"blhost -p {port_arg} get-property 1")
+        if app_erase_size is not None:
+            print(f"blhost -p {port_arg} flash-erase-region {app_addr_str} 0x{app_erase_size:X}")
+        print(f'blhost -p {port_arg} write-memory {app_addr_str} "{app_path}"')
+        print(f"blhost -p {port_arg} reset")
+    print("==================================================================")
 
 
 def format_port_arg(port: str, baudrate: int) -> str:
@@ -579,6 +694,31 @@ def detect_flw_phys_base(mboot, port_arg: str, verbose: bool = False) -> int:
     )
 
 
+def probe_addr0_blank(mboot, port_arg: str, verbose: bool = False) -> bool:
+    """Probe Flash 0x00000000 via ISP to detect a blank chip (no NBU present).
+
+    When a valid NBU exists at 0x0, ISP blocks reads (0x27d8 Memory Range Invalid).
+    On a truly blank chip with no NBU, 0x00000000 is readable and erased (0xFFFFFFFF).
+    """
+    mboot_logger = logging.getLogger("spsdk.mboot.mcuboot")
+    prev_level = mboot_logger.level
+    mboot_logger.setLevel(logging.CRITICAL)
+    try:
+        log_isp_cmd(verbose, port_arg, "read-memory 0x00000000 4")
+        raw = mboot.read_memory(0x00000000, 4)
+        if raw is not None and len(raw) == 4:
+            word = struct.unpack("<I", raw)[0]
+            log_isp_resp(verbose, mboot, f"0x{word:08X} ({raw.hex(' ')})")
+            if word == 0xFFFFFFFF:
+                print("[INFO] Flash 0x00000000 = 0xFFFFFFFF -> blank chip detected (no NBU at 0x0).")
+                return True
+            return False
+        log_isp_resp(verbose, mboot)
+        return False
+    finally:
+        mboot_logger.setLevel(prev_level)
+
+
 def decode_nbu_addr(word: int) -> int:
     """Decode NBU_UPDATE_IMG_ADDR / NBU_RECOVERY_IMG_ADDR: IFR[offset][31:11] * 4096."""
     return ((word >> IFR_NBU_ADDR_SHIFT) & IFR_NBU_ADDR_MASK) * IFR_NBU_ADDR_UNIT
@@ -597,7 +737,7 @@ def format_ifr_addr_derivation(word: int) -> str:
 def flash_combo_via_isp(
     trigger_path: Path,
     sb4_path: Path,
-    output_path: Path,
+    output_path: Optional[Path],
     base_addr: Optional[int],
     sb4_addr: Optional[int],
     pad_byte: int,
@@ -713,110 +853,239 @@ def flash_combo_via_isp(
             decoded_upd_addr = decode_nbu_addr(upd_word)
             log_isp_resp(verbose, mboot, f"0x{upd_word:08X} ({raw_upd_post.hex(' ')})")
 
-        # Resolve NBU_UPDATE_IMG_ADDR dynamically from CMPA IFR[0x01000334] unless overridden
-        if sb4_addr is None:
-            effective_sb4_addr = decoded_upd_addr
-            if upd_word in (None, 0x00000000, 0xFFFFFFFF) or effective_sb4_addr == 0:
-                if dry_run and ifr0_path is not None and ifr0_path.is_file():
-                    ifr0_data = ifr0_path.read_bytes()
-                    upd_off = IFR_NBU_UPDATE_ADDR_OFFSET & 0xFFFF
-                    exp_upd_word = struct.unpack("<I", ifr0_data[upd_off : upd_off + 4])[0]
-                    upd_word = exp_upd_word
-                    effective_sb4_addr = decode_nbu_addr(exp_upd_word)
-                    print(
-                        f"[WARN] Board IFR[0x{IFR_NBU_UPDATE_ADDR_OFFSET:08X}] is unset; "
-                        f"using target NBU_UPDATE_IMG_ADDR=0x{effective_sb4_addr:08X} from {ifr0_path.name}."
-                    )
-                else:
-                    raise RuntimeError(
-                        f"CMPA IFR[0x{IFR_NBU_UPDATE_ADDR_OFFSET:08X}]=0x{(upd_word or 0):08X} is unset; "
-                        "provide kw43IFR0LOCAnchor.bin via --ifr0 or pass --sb4-addr explicitly."
-                    )
-        else:
-            effective_sb4_addr = sb4_addr
-            print(f"[INFO] Using explicit --sb4-addr = 0x{effective_sb4_addr:08X}")
+        # Detect blank chip (Flash 0x00000000 erased / no NBU present)
+        is_blank_recovery = probe_addr0_blank(mboot, port_arg=port_arg, verbose=verbose)
 
-        effective_base_addr = (
-            base_addr
-            if base_addr is not None
-            else detect_flw_phys_base(mboot, port_arg=port_arg, verbose=verbose)
-        )
-        combo_data, trigger_len, pad_len, sb4_len = build_combo_binary(
-            trigger_path=trigger_path,
-            sb4_path=sb4_path,
-            base_addr=effective_base_addr,
-            sb4_addr=effective_sb4_addr,
-            pad_byte=pad_byte,
-        )
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_bytes(combo_data)
+        if is_blank_recovery:
+            if sb4_addr is not None:
+                effective_sb4_addr = sb4_addr
+                print(f"[INFO] Using explicit --sb4-addr = 0x{effective_sb4_addr:08X}")
+            elif rec_word not in (None, 0x00000000, 0xFFFFFFFF) and decode_nbu_addr(rec_word) != 0:
+                effective_sb4_addr = decode_nbu_addr(rec_word)
+                print(
+                    f"[INFO] Using CMPA IFR[0x{IFR_NBU_RECOVERY_ADDR_OFFSET:08X}] "
+                    f"NBU_RECOVERY_IMG_ADDR = 0x{effective_sb4_addr:08X}"
+                )
+            else:
+                effective_sb4_addr = DEFAULT_SB4_PHYS_ADDR
+                print(
+                    f"[INFO] Blank-chip recovery with unset IFR[0x{IFR_NBU_RECOVERY_ADDR_OFFSET:08X}] "
+                    f"-> using ROM default recovery address 0x{effective_sb4_addr:08X} (no IFR0 file required)."
+                )
 
-        erase_size = align_up(len(combo_data), FLASH_SECTOR_SIZE)
-        print_summary_and_commands(
-            output_path=output_path,
-            trigger_path=trigger_path,
-            sb4_path=sb4_path,
-            base_addr=effective_base_addr,
-            sb4_addr=effective_sb4_addr,
-            pad_byte=pad_byte,
-            trigger_len=trigger_len,
-            pad_len=pad_len,
-            sb4_len=sb4_len,
-            total_len=len(combo_data),
-            erase_size=erase_size,
-            port=port,
-            baudrate=baudrate,
-            app_path=app_path,
-            app_addr=app_addr if app_addr is not None else effective_base_addr,
-            app_erase_size=app_erase_size,
-            ifr_rec_word=rec_word,
-            ifr_upd_word=upd_word,
-        )
-
-        if dry_run:
-            print(
-                "[INFO] --dry-run enabled: combo binary generated from live ISP probe; "
-                "skipping flash erase/write/reset."
+            effective_base_addr = (
+                base_addr
+                if base_addr is not None
+                else detect_flw_phys_base(mboot, port_arg=port_arg, verbose=verbose)
             )
-            return
+            trigger_data, sb4_data, gap_len = load_trigger_and_sb4(
+                trigger_path=trigger_path,
+                sb4_path=sb4_path,
+                base_addr=effective_base_addr,
+                sb4_addr=effective_sb4_addr,
+            )
 
-        print("[INFO] Running flash-erase-all...")
-        log_isp_cmd(verbose, port_arg, "flash-erase-all")
-        ok = mboot.flash_erase_all()
-        log_isp_resp(verbose, mboot)
-        if not ok:
-            raise RuntimeError(f"flash-erase-all failed: {mboot.status_string}")
-        print("[OK] flash-erase-all succeeded.")
+            print_blank_recovery_summary(
+                trigger_path=trigger_path,
+                trigger_len=len(trigger_data),
+                base_addr=effective_base_addr,
+                sb4_path=sb4_path,
+                sb4_len=len(sb4_data),
+                recovery_addr=effective_sb4_addr,
+                port=port,
+                baudrate=baudrate,
+                app_path=app_path,
+                app_addr=app_addr,
+                app_erase_size=app_erase_size,
+                ifr_rec_word=rec_word,
+                ifr_upd_word=upd_word,
+            )
 
-        print(f"[INFO] Writing combo image ({len(combo_data)} bytes) to 0x{effective_base_addr:08X}...")
-        log_isp_cmd(verbose, port_arg, f'write-memory 0x{effective_base_addr:08X} "{output_path}"')
-        ok = mboot.write_memory(
-            address=effective_base_addr,
-            data=combo_data,
-            progress_callback=make_progress_printer("Write Combo"),
-        )
-        log_isp_resp(verbose, mboot, f"{len(combo_data)} bytes")
-        if not ok:
-            raise RuntimeError(f"write-memory failed: {mboot.status_string}")
-        print("[OK] Combo image written successfully.")
+            if dry_run:
+                print(
+                    "[INFO] --dry-run enabled: live ISP probe complete (blank-chip recovery path); "
+                    "skipping flash erase/write/reset."
+                )
+                return
 
-        print("[INFO] Sending ISP reset command...")
-        log_isp_cmd(verbose, port_arg, "reset")
-        ok = mboot.reset(reopen=False)
-        log_isp_resp(verbose, mboot)
-        if not ok:
-            raise RuntimeError(f"reset failed: {mboot.status_string}")
+            print("[INFO] Running flash-erase-all...")
+            log_isp_cmd(verbose, port_arg, "flash-erase-all")
+            ok = mboot.flash_erase_all()
+            log_isp_resp(verbose, mboot)
+            if not ok:
+                raise RuntimeError(f"flash-erase-all failed: {mboot.status_string}")
+            print("[OK] flash-erase-all succeeded.")
+
+            print(
+                f"[INFO] Writing trigger ({trigger_path.name}, {len(trigger_data)} bytes) "
+                f"to 0x{effective_base_addr:08X}..."
+            )
+            log_isp_cmd(verbose, port_arg, f'write-memory 0x{effective_base_addr:08X} "{trigger_path}"')
+            ok = mboot.write_memory(
+                address=effective_base_addr,
+                data=trigger_data,
+                progress_callback=make_progress_printer("Write Trigger"),
+            )
+            log_isp_resp(verbose, mboot, f"{len(trigger_data)} bytes")
+            if not ok:
+                raise RuntimeError(f"trigger write-memory failed: {mboot.status_string}")
+            print("[OK] Trigger image written successfully.")
+
+            print(
+                f"[INFO] Writing NBU SB4 ({sb4_path.name}, {len(sb4_data)} bytes) "
+                f"to recovery address 0x{effective_sb4_addr:08X} (skipping {gap_len} B 0xFF gap)..."
+            )
+            log_isp_cmd(verbose, port_arg, f'write-memory 0x{effective_sb4_addr:08X} "{sb4_path}"')
+            ok = mboot.write_memory(
+                address=effective_sb4_addr,
+                data=sb4_data,
+                progress_callback=make_progress_printer("Write NBU SB4"),
+            )
+            log_isp_resp(verbose, mboot, f"{len(sb4_data)} bytes")
+            if not ok:
+                raise RuntimeError(f"sb4 write-memory failed: {mboot.status_string}")
+            print("[OK] NBU SB4 written to recovery address successfully.")
+
+            print("[INFO] Sending ISP reset command (BootROM will auto-install NBU into flash 0x0)...")
+            log_isp_cmd(verbose, port_arg, "reset")
+            ok = mboot.reset(reopen=False)
+            log_isp_resp(verbose, mboot)
+            if not ok:
+                raise RuntimeError(f"reset failed: {mboot.status_string}")
+        else:
+            # Non-blank path: resolve NBU_UPDATE_IMG_ADDR dynamically from CMPA IFR[0x01000334]
+            if sb4_addr is None:
+                effective_sb4_addr = decoded_upd_addr
+                if upd_word in (None, 0x00000000, 0xFFFFFFFF) or effective_sb4_addr == 0:
+                    if dry_run and ifr0_path is not None and ifr0_path.is_file():
+                        ifr0_data = ifr0_path.read_bytes()
+                        upd_off = IFR_NBU_UPDATE_ADDR_OFFSET & 0xFFFF
+                        exp_upd_word = struct.unpack("<I", ifr0_data[upd_off : upd_off + 4])[0]
+                        upd_word = exp_upd_word
+                        effective_sb4_addr = decode_nbu_addr(exp_upd_word)
+                        print(
+                            f"[WARN] Board IFR[0x{IFR_NBU_UPDATE_ADDR_OFFSET:08X}] is unset; "
+                            f"using target NBU_UPDATE_IMG_ADDR=0x{effective_sb4_addr:08X} from {ifr0_path.name}."
+                        )
+                    else:
+                        raise RuntimeError(
+                            f"CMPA IFR[0x{IFR_NBU_UPDATE_ADDR_OFFSET:08X}]=0x{(upd_word or 0):08X} is unset "
+                            "while Flash 0x0 is non-blank (existing NBU present). "
+                            "Provide kw43IFR0LOCAnchor.bin via --ifr0 or pass --sb4-addr 0x80000 explicitly."
+                        )
+            else:
+                effective_sb4_addr = sb4_addr
+                print(f"[INFO] Using explicit --sb4-addr = 0x{effective_sb4_addr:08X}")
+
+            effective_base_addr = (
+                base_addr
+                if base_addr is not None
+                else detect_flw_phys_base(mboot, port_arg=port_arg, verbose=verbose)
+            )
+            trigger_data, sb4_data, gap_len = load_trigger_and_sb4(
+                trigger_path=trigger_path,
+                sb4_path=sb4_path,
+                base_addr=effective_base_addr,
+                sb4_addr=effective_sb4_addr,
+            )
+            if output_path is not None:
+                combo_data, _, _, _ = build_combo_binary(
+                    trigger_path=trigger_path,
+                    sb4_path=sb4_path,
+                    base_addr=effective_base_addr,
+                    sb4_addr=effective_sb4_addr,
+                    pad_byte=pad_byte,
+                )
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                output_path.write_bytes(combo_data)
+
+            print_summary_and_commands(
+                output_path=output_path,
+                trigger_path=trigger_path,
+                sb4_path=sb4_path,
+                base_addr=effective_base_addr,
+                sb4_addr=effective_sb4_addr,
+                pad_byte=pad_byte,
+                trigger_len=len(trigger_data),
+                pad_len=gap_len,
+                sb4_len=len(sb4_data),
+                port=port,
+                baudrate=baudrate,
+                app_path=app_path,
+                app_addr=app_addr if app_addr is not None else effective_base_addr,
+                app_erase_size=app_erase_size,
+                ifr_rec_word=rec_word,
+                ifr_upd_word=upd_word,
+            )
+
+            if dry_run:
+                print(
+                    "[INFO] --dry-run enabled: live ISP probe complete; "
+                    "skipping flash erase/write/reset."
+                )
+                return
+
+            print("[INFO] Running flash-erase-all...")
+            log_isp_cmd(verbose, port_arg, "flash-erase-all")
+            ok = mboot.flash_erase_all()
+            log_isp_resp(verbose, mboot)
+            if not ok:
+                raise RuntimeError(f"flash-erase-all failed: {mboot.status_string}")
+            print("[OK] flash-erase-all succeeded.")
+
+            print(
+                f"[INFO] Writing trigger ({trigger_path.name}, {len(trigger_data)} bytes) "
+                f"to 0x{effective_base_addr:08X}..."
+            )
+            log_isp_cmd(verbose, port_arg, f'write-memory 0x{effective_base_addr:08X} "{trigger_path}"')
+            ok = mboot.write_memory(
+                address=effective_base_addr,
+                data=trigger_data,
+                progress_callback=make_progress_printer("Write Trigger"),
+            )
+            log_isp_resp(verbose, mboot, f"{len(trigger_data)} bytes")
+            if not ok:
+                raise RuntimeError(f"trigger write-memory failed: {mboot.status_string}")
+            print("[OK] Trigger image written successfully.")
+
+            print(
+                f"[INFO] Writing NBU SB4 ({sb4_path.name}, {len(sb4_data)} bytes) "
+                f"to 0x{effective_sb4_addr:08X} (skipping {gap_len} B 0xFF gap)..."
+            )
+            log_isp_cmd(verbose, port_arg, f'write-memory 0x{effective_sb4_addr:08X} "{sb4_path}"')
+            ok = mboot.write_memory(
+                address=effective_sb4_addr,
+                data=sb4_data,
+                progress_callback=make_progress_printer("Write NBU SB4"),
+            )
+            log_isp_resp(verbose, mboot, f"{len(sb4_data)} bytes")
+            if not ok:
+                raise RuntimeError(f"sb4 write-memory failed: {mboot.status_string}")
+            print("[OK] NBU SB4 image written successfully.")
+
+            print("[INFO] Sending ISP reset command...")
+            log_isp_cmd(verbose, port_arg, "reset")
+            ok = mboot.reset(reopen=False)
+            log_isp_resp(verbose, mboot)
+            if not ok:
+                raise RuntimeError(f"reset failed: {mboot.status_string}")
 
     if wait_seconds > 0:
-        triggered = monitor_trigger_uart(
-            port=port,
-            baudrate=monitor_baudrate,
-        )
-        if not triggered:
-            raise RuntimeError(
-                "Did not observe trigger binary boot on UART; aborting before --app erase "
-                "so the staged .sb4 is not wiped."
+        if is_blank_recovery:
+            print(
+                "[INFO] Blank-chip recovery triggered; polling ISP while BootROM installs NBU into flash 0x0 "
+                "(if ISP does not reply, press SW1 or power-cycle without SW2)..."
             )
+        else:
+            triggered = monitor_trigger_uart(
+                port=port,
+                baudrate=monitor_baudrate,
+            )
+            if not triggered:
+                raise RuntimeError(
+                    "Did not observe trigger binary boot on UART; aborting before --app erase "
+                    "so the staged .sb4 is not wiped."
+                )
         wait_for_isp_ready(
             port=port,
             baudrate=baudrate,
@@ -951,7 +1220,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         type=Path,
         default=None,
-        help="Output combo .bin path (default: <sb4_stem>_combo.bin in current script dir).",
+        help=(
+            "Optional: export a padded single combo .bin to this path "
+            "(default: none; ISP writes trigger and .sb4 directly without 0xFF padding)."
+        ),
     )
     parser.add_argument(
         "--base-addr",
@@ -1071,11 +1343,7 @@ def main() -> int:
 
     try:
         port, baudrate = resolve_port_and_baudrate(args.port, args.baudrate)
-        output_path = (
-            args.output
-            if args.output is not None
-            else (SCRIPT_DIR / f"{args.sb4.stem}_combo.bin")
-        )
+        output_path = args.output
 
         app_data: Optional[bytes] = None
         effective_app_path: Optional[Path] = None
@@ -1127,17 +1395,23 @@ def main() -> int:
             effective_app_addr = (
                 args.app_addr if args.app_addr is not None else effective_base_addr
             )
-            combo_data, trigger_len, pad_len, sb4_len = build_combo_binary(
+            trigger_data, sb4_data, gap_len = load_trigger_and_sb4(
                 trigger_path=args.trigger,
                 sb4_path=args.sb4,
                 base_addr=effective_base_addr,
                 sb4_addr=effective_sb4_addr,
-                pad_byte=args.pad_byte,
             )
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.write_bytes(combo_data)
+            if output_path is not None:
+                combo_data, _, _, _ = build_combo_binary(
+                    trigger_path=args.trigger,
+                    sb4_path=args.sb4,
+                    base_addr=effective_base_addr,
+                    sb4_addr=effective_sb4_addr,
+                    pad_byte=args.pad_byte,
+                )
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                output_path.write_bytes(combo_data)
 
-            erase_size = align_up(len(combo_data), FLASH_SECTOR_SIZE)
             print_summary_and_commands(
                 output_path=output_path,
                 trigger_path=args.trigger,
@@ -1145,11 +1419,9 @@ def main() -> int:
                 base_addr=effective_base_addr,
                 sb4_addr=effective_sb4_addr,
                 pad_byte=args.pad_byte,
-                trigger_len=trigger_len,
-                pad_len=pad_len,
-                sb4_len=sb4_len,
-                total_len=len(combo_data),
-                erase_size=erase_size,
+                trigger_len=len(trigger_data),
+                pad_len=gap_len,
+                sb4_len=len(sb4_data),
                 port=port,
                 baudrate=baudrate,
                 app_path=effective_app_path,
